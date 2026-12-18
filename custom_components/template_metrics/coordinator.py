@@ -127,7 +127,6 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             template = Template(metric["template"], self.hass)
             rendered_value = template.async_render()
             if rendered_value is None:
-                _LOGGER.error(f"Template for {metric['name']} returned None")
                 raise UpdateFailed(f"Template {metric['name']} returned None")
 
             base_attributes = self._render_metric_attributes(metric)
@@ -160,7 +159,6 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             return values, observations
         except TemplateError as err:
-            _LOGGER.error(f"Template {metric} is invalid: {err}")
             raise UpdateFailed(f"Template {metric} is invalid: {err}")
 
     async def _async_setup(self):
@@ -201,11 +199,6 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     attribute_template, self.hass
                 ).async_render()
                 if rendered_attribute is None:
-                    _LOGGER.error(
-                        "Template for attribute %s of %s returned None",
-                        attribute_name,
-                        metric["name"],
-                    )
                     raise UpdateFailed(
                         f"Template attribute {attribute_name} returned None for {metric['name']}"
                     )
@@ -227,11 +220,6 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 try:
                     candidate = json.loads(stripped_value)
                 except json.JSONDecodeError as err:
-                    _LOGGER.error(
-                        "Template for %s returned invalid JSON payload: %s",
-                        metric_name,
-                        stripped_value,
-                    )
                     raise UpdateFailed(
                         f"Template {metric_name} returned invalid JSON payload"
                     ) from err
@@ -277,12 +265,6 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return float(raw_value)
         except (TypeError, ValueError) as err:
             context = f" entry {series_index}" if series_index is not None else ""
-            _LOGGER.error(
-                "Invalid numeric value for %s%s: %s",
-                metric_name,
-                context,
-                raw_value,
-            )
             raise UpdateFailed(
                 f"Invalid numeric value for {metric_name}{context}: {raw_value}"
             ) from err
@@ -316,15 +298,15 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 for name, observations in series.items()
                 if name not in failed
             }
-            if first_error is not None:
-                raise first_error
-
-            self.last_update_success = True
-            return {"success": True, "data": metrics_data, "enabled": True}
         except Exception as err:  # noqa: BLE001
             self.last_update_success = False
             _LOGGER.error(f"Error updating metrics: {err}")
             raise UpdateFailed(f"Failed to update metrics: {err}")
+        if first_error is not None:
+            self.last_update_success = False
+            raise UpdateFailed(f"Failed to update metrics: {first_error}")
+        self.last_update_success = True
+        return {"success": True, "data": metrics_data, "enabled": True}
 
     async def async_request_refresh(self) -> None:
         """Request a refresh and always notify listeners to re-evaluate.

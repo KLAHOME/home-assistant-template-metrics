@@ -119,11 +119,16 @@ def _series_metric(template: str) -> list[dict[str, str]]:
     return [{"name": "version_info", "template": template}]
 
 
-async def _setup_series(hass: HomeAssistant, mock_config) -> None:
+async def _setup_series(
+    hass: HomeAssistant, mock_config, extra_metrics: list[dict] | None = None
+) -> None:
     hass.states.async_set(
         "input_text.series", '[{"value": 1, "attributes": {"channel": "a"}}]'
     )
-    mock_config[DOMAIN]["metrics"] = _series_metric("{{ states('input_text.series') }}")
+    mock_config[DOMAIN]["metrics"] = [
+        *_series_metric("{{ states('input_text.series') }}"),
+        *(extra_metrics or []),
+    ]
     await async_setup_component(hass, "homeassistant", {})
     assert await async_setup_component(hass, DOMAIN, mock_config)
     await hass.async_block_till_done()
@@ -172,13 +177,12 @@ async def test_failed_metric_drops_its_series_only(
 ):
     """A failing template exports no old series; other metrics keep updating."""
     hass.states.async_set("sensor.temp", "20.0")
-    await _setup_series(hass, mock_config)
-    mock_config[DOMAIN]["metrics"].append(
-        {"name": "temperature", "template": "{{ states('sensor.temp') | float }}"}
+    await _setup_series(
+        hass,
+        mock_config,
+        [{"name": "temperature", "template": "{{ states('sensor.temp') | float }}"}],
     )
     coordinator = hass.data[DOMAIN]["coordinator"]
-    coordinator._config = mock_config[DOMAIN]
-    await coordinator._async_update_data()
     assert set(mock_opentelemetry.collect_series()) == {"version_info", "temperature"}
 
     hass.states.async_set("input_text.series", "not a number")
@@ -189,6 +193,15 @@ async def test_failed_metric_drops_its_series_only(
     exported = mock_opentelemetry.collect_series()
     assert "version_info" not in exported
     assert [value for value, _ in exported["temperature"]] == [21.0]
+
+    hass.states.async_set(
+        "input_text.series", '[{"value": 1, "attributes": {"channel": "a"}}]'
+    )
+    await coordinator._async_update_data()
+
+    exported = mock_opentelemetry.collect_series()
+    assert set(exported) == {"version_info", "temperature"}
+    assert [value for value, _ in exported["version_info"]] == [1.0]
 
 
 async def test_coordinator_disabled(
