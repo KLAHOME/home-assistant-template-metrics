@@ -4,7 +4,8 @@ import os
 import sys
 
 import pytest
-from opentelemetry.sdk.metrics.export import MetricExportResult
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader, MetricExportResult
 
 from custom_components.template_metrics.const import DOMAIN, OPT_IN_METRIC
 
@@ -41,6 +42,21 @@ def mock_config():
     }
 
 
+def _collect_series(reader: InMemoryMetricReader) -> dict[str, list[tuple]]:
+    data = reader.get_metrics_data()
+    series: dict[str, list[tuple]] = {}
+    if data is None:
+        return series
+    for resource_metrics in data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                series[metric.name] = [
+                    (point.value, dict(point.attributes or {}))
+                    for point in metric.data.data_points
+                ]
+    return series
+
+
 @pytest.fixture()
 def mock_opentelemetry(mocker):
     """Mock OpenTelemetry components to avoid real metric exports."""
@@ -59,6 +75,12 @@ def mock_opentelemetry(mocker):
         opt_in_gauge if name == OPT_IN_METRIC else mock_gauge
     )
     mock_gauge.opt_in_gauge = opt_in_gauge
+    reader = InMemoryMetricReader()
+    real_meter = MeterProvider(metric_readers=[reader]).get_meter("test")
+    mock_meter.return_value.create_observable_gauge.side_effect = (
+        real_meter.create_observable_gauge
+    )
+    mock_gauge.collect_series = lambda: _collect_series(reader)
     # The exporter behind the gate, to check what actually leaves the instance
     mock_gauge.exporter = exporter_cls.return_value
     return mock_gauge

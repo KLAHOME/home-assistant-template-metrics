@@ -25,11 +25,13 @@ async def test_coordinator_update(hass: HomeAssistant, mock_config, mock_opentel
     assert data["data"]["ha_temperature_adjusted"] == pytest.approx(
         24.0
     )  # (20.0 * 1.1 + 2)
-    mock_opentelemetry.set.assert_called()
-    _, kwargs = mock_opentelemetry.set.call_args
-    assert kwargs.get("attributes") == {
-        "job": "homeassistant",
-        "instance": "test-instance",
+    assert mock_opentelemetry.collect_series() == {
+        "ha_temperature_adjusted": [
+            (
+                pytest.approx(24.0),
+                {"job": "homeassistant", "instance": "test-instance"},
+            )
+        ]
     }
 
 
@@ -53,12 +55,11 @@ async def test_coordinator_metric_attributes(
     assert data["success"] is True
     assert data["enabled"] is True
     assert data["data"]["ha_temperature_adjusted"] == pytest.approx(24.0)
-    mock_opentelemetry.set.assert_called()
-    _, kwargs = mock_opentelemetry.set.call_args
-    assert kwargs.get("attributes") == {
+    [(_, attributes)] = mock_opentelemetry.collect_series()["ha_temperature_adjusted"]
+    assert attributes == {
         "job": "homeassistant",
         "instance": "test-instance",
-        "battery_types": ["AA", "AAA"],
+        "battery_types": ("AA", "AAA"),
         "battery_note": 20.0,
     }
 
@@ -82,7 +83,6 @@ async def test_coordinator_multi_series_metric(
     await hass.async_block_till_done()
 
     coordinator = hass.data[DOMAIN]["coordinator"]
-    mock_opentelemetry.set.reset_mock()
     data = await coordinator._async_update_data()
 
     expected_series = [
@@ -110,15 +110,85 @@ async def test_coordinator_multi_series_metric(
     assert data["success"] is True
     assert data["enabled"] is True
     assert data["data"]["battery_quantities"] == expected_series
-    assert mock_opentelemetry.set.call_count == 2
-    assert (
-        mock_opentelemetry.set.call_args_list[0][1].get("attributes")
-        == expected_series[0]["attributes"]
+    assert mock_opentelemetry.collect_series()["battery_quantities"] == [
+        (entry["value"], entry["attributes"]) for entry in expected_series
+    ]
+
+
+def _series_metric(template: str) -> list[dict[str, str]]:
+    return [{"name": "version_info", "template": template}]
+
+
+async def _setup_series(hass: HomeAssistant, mock_config) -> None:
+    hass.states.async_set(
+        "input_text.series", '[{"value": 1, "attributes": {"channel": "a"}}]'
     )
-    assert (
-        mock_opentelemetry.set.call_args_list[1][1].get("attributes")
-        == expected_series[1]["attributes"]
+    mock_config[DOMAIN]["metrics"] = _series_metric("{{ states('input_text.series') }}")
+    await async_setup_component(hass, "homeassistant", {})
+    assert await async_setup_component(hass, DOMAIN, mock_config)
+    await hass.async_block_till_done()
+
+
+async def test_replaced_series_is_not_exported(
+    hass: HomeAssistant, mock_config, mock_opentelemetry
+):
+    """A series missing from the latest evaluation disappears from the export."""
+    await _setup_series(hass, mock_config)
+    coordinator = hass.data[DOMAIN]["coordinator"]
+    labels = {"job": "homeassistant", "instance": "test-instance"}
+    assert mock_opentelemetry.collect_series()["version_info"] == [
+        (1.0, {**labels, "channel": "a"})
+    ]
+
+    hass.states.async_set(
+        "input_text.series", '[{"value": 1, "attributes": {"channel": "b"}}]'
     )
+    await coordinator._async_update_data()
+
+    assert mock_opentelemetry.collect_series()["version_info"] == [
+        (1.0, {**labels, "channel": "b"})
+    ]
+    assert mock_opentelemetry.collect_series()["version_info"] == [
+        (1.0, {**labels, "channel": "b"})
+    ]
+
+
+async def test_empty_series_list_exports_nothing(
+    hass: HomeAssistant, mock_config, mock_opentelemetry
+):
+    """An empty list removes every series of the metric from the export."""
+    await _setup_series(hass, mock_config)
+    coordinator = hass.data[DOMAIN]["coordinator"]
+
+    hass.states.async_set("input_text.series", "[]")
+    data = await coordinator._async_update_data()
+
+    assert data["data"]["version_info"] == []
+    assert "version_info" not in mock_opentelemetry.collect_series()
+
+
+async def test_failed_metric_drops_its_series_only(
+    hass: HomeAssistant, mock_config, mock_opentelemetry
+):
+    """A failing template exports no old series; other metrics keep updating."""
+    hass.states.async_set("sensor.temp", "20.0")
+    await _setup_series(hass, mock_config)
+    mock_config[DOMAIN]["metrics"].append(
+        {"name": "temperature", "template": "{{ states('sensor.temp') | float }}"}
+    )
+    coordinator = hass.data[DOMAIN]["coordinator"]
+    coordinator._config = mock_config[DOMAIN]
+    await coordinator._async_update_data()
+    assert set(mock_opentelemetry.collect_series()) == {"version_info", "temperature"}
+
+    hass.states.async_set("input_text.series", "not a number")
+    hass.states.async_set("sensor.temp", "21.0")
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    exported = mock_opentelemetry.collect_series()
+    assert "version_info" not in exported
+    assert [value for value, _ in exported["temperature"]] == [21.0]
 
 
 async def test_coordinator_disabled(
@@ -134,12 +204,11 @@ async def test_coordinator_disabled(
     coordinator.set_enabled(False)
     assert coordinator.enabled is False
 
-    mock_opentelemetry.set.reset_mock()
     data = await coordinator._async_update_data()
     assert data["success"] is True
     assert data["enabled"] is False
     assert data["data"] == {}
-    mock_opentelemetry.set.assert_not_called()
+    assert mock_opentelemetry.collect_series() == {}
 
 
 async def test_coordinator_update_data_none_value(

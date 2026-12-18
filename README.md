@@ -56,6 +56,11 @@ each object includes a numeric `value` and optional `attributes`. The per-entry
 attributes are merged with any metric-level attributes before the gauge is
 exported.
 
+Each export contains only the series of the latest evaluation: a series that
+the template no longer returns disappears at once, and an empty array exports
+no series. If a metric's template fails, that metric exports nothing until it
+evaluates again; the other metrics keep updating.
+
 ```yaml
 metrics:
   - name: battery_notes_quantity
