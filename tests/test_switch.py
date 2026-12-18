@@ -41,11 +41,10 @@ async def test_switch_toggle(hass: HomeAssistant, mock_config, mock_opentelemetr
     state = hass.states.get("switch.template_metrics_switch")
     assert state.state == "off"
 
-    mock_opentelemetry.set.reset_mock()
     data = await coordinator._async_update_data()
     assert data["enabled"] is False
     assert data["data"] == {}
-    mock_opentelemetry.set.assert_not_called()
+    assert mock_opentelemetry.collect_series() == {}
 
     await hass.services.async_call(
         "switch", "turn_on", {"entity_id": "switch.template_metrics_switch"}
@@ -57,7 +56,7 @@ async def test_switch_toggle(hass: HomeAssistant, mock_config, mock_opentelemetr
     data = await coordinator._async_update_data()
     assert data["enabled"] is True
     assert "ha_temperature_adjusted" in data["data"]
-    mock_opentelemetry.set.assert_called()
+    assert "ha_temperature_adjusted" in mock_opentelemetry.collect_series()
 
 
 async def _setup(hass: HomeAssistant, mock_config) -> None:
@@ -90,7 +89,7 @@ async def test_switch_restores_off_without_opt_out(
     coordinator = hass.data[DOMAIN][COORDINATOR]
     assert coordinator.enabled is False
     # Off from the start: the first refresh neither recorded metrics nor opt-in
-    mock_opentelemetry.set.assert_not_called()
+    assert mock_opentelemetry.collect_series() == {}
     mock_opentelemetry.opt_in_gauge.set.assert_not_called()
 
     gate = hass.data[DOMAIN][GATE]
@@ -100,7 +99,7 @@ async def test_switch_restores_off_without_opt_out(
 
     data = await coordinator._async_update_data()
     assert data["enabled"] is False
-    mock_opentelemetry.set.assert_not_called()
+    assert mock_opentelemetry.collect_series() == {}
 
 
 async def test_switch_restores_on(hass: HomeAssistant, mock_config, mock_opentelemetry):

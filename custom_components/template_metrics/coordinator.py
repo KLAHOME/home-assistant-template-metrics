@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import Iterable
 from datetime import timedelta
 from typing import Any
 
@@ -9,6 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import TemplateError
 from homeassistant.helpers.template import Template
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from opentelemetry.metrics import CallbackOptions, Observation
 from opentelemetry.sdk.metrics import Meter
 
 from .const import (
@@ -43,6 +45,8 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._opt_in_gauge = None
         self.last_update_success = True
         self._attributes: dict[str, Any] = {}
+        self._series: dict[str, tuple[Observation, ...]] = {}
+        self._gauges: set[str] = set()
 
         job_label = config.get(JOB_LABEL, DEFAULT_JOB_LABEL)
         if job_label:
@@ -82,6 +86,7 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._set_opt_in(0)
             if gate is not None:
                 gate.disable(send_opt_out=opt_out)
+            self._series = {}
         _LOGGER.debug(f"Metrics set to {'' if enabled else 'not'} enabled")
         # Notify listeners immediately so entities re-evaluate their state
         self.async_set_updated_data(
@@ -103,6 +108,58 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             gauge.set(value, attributes=dict(self._attributes))
         else:
             gauge.set(value)
+
+    def _ensure_gauge(self, name: str) -> None:
+        if name in self._gauges:
+            return
+        self.meter.create_observable_gauge(
+            name,
+            callbacks=[lambda options, name=name: self._observe(name, options)],
+            description=f"HA {name}",
+        )
+        self._gauges.add(name)
+
+    def _observe(self, name: str, _options: CallbackOptions) -> Iterable[Observation]:
+        return self._series.get(name, ())
+
+    def _evaluate_metric(self, metric: dict[str, Any]) -> tuple[Any, list[Observation]]:
+        try:
+            template = Template(metric["template"], self.hass)
+            rendered_value = template.async_render()
+            if rendered_value is None:
+                raise UpdateFailed(f"Template {metric['name']} returned None")
+
+            base_attributes = self._render_metric_attributes(metric)
+
+            series_entries = self._extract_series_entries(
+                rendered_value, metric["name"]
+            )
+            if series_entries is None:
+                float_value = self._coerce_to_float(rendered_value, metric["name"])
+                _LOGGER.debug("Updated metric %s: %s", metric["name"], float_value)
+                return float_value, [Observation(float_value, base_attributes or None)]
+
+            values: list[dict[str, Any]] = []
+            observations: list[Observation] = []
+            for index, series_entry in enumerate(series_entries):
+                float_value = self._coerce_to_float(
+                    series_entry["value"],
+                    metric["name"],
+                    series_index=index,
+                )
+                entry_attributes = dict(base_attributes)
+                entry_attributes.update(series_entry["attributes"])
+                observations.append(Observation(float_value, entry_attributes or None))
+                values.append({"value": float_value, "attributes": entry_attributes})
+                _LOGGER.debug(
+                    "Updated metric %s series %s: %s",
+                    metric["name"],
+                    entry_attributes,
+                    float_value,
+                )
+            return values, observations
+        except TemplateError as err:
+            raise UpdateFailed(f"Template {metric} is invalid: {err}")
 
     async def _async_setup(self):
         """Set up the coordinator
@@ -142,11 +199,6 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     attribute_template, self.hass
                 ).async_render()
                 if rendered_attribute is None:
-                    _LOGGER.error(
-                        "Template for attribute %s of %s returned None",
-                        attribute_name,
-                        metric["name"],
-                    )
                     raise UpdateFailed(
                         f"Template attribute {attribute_name} returned None for {metric['name']}"
                     )
@@ -168,11 +220,6 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 try:
                     candidate = json.loads(stripped_value)
                 except json.JSONDecodeError as err:
-                    _LOGGER.error(
-                        "Template for %s returned invalid JSON payload: %s",
-                        metric_name,
-                        stripped_value,
-                    )
                     raise UpdateFailed(
                         f"Template {metric_name} returned invalid JSON payload"
                     ) from err
@@ -218,12 +265,6 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return float(raw_value)
         except (TypeError, ValueError) as err:
             context = f" entry {series_index}" if series_index is not None else ""
-            _LOGGER.error(
-                "Invalid numeric value for %s%s: %s",
-                metric_name,
-                context,
-                raw_value,
-            )
             raise UpdateFailed(
                 f"Invalid numeric value for {metric_name}{context}: {raw_value}"
             ) from err
@@ -237,68 +278,35 @@ class TemplateMetricsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             self._set_opt_in(1)
             metrics_data: dict[str, Any] = {}
+            series: dict[str, list[Observation]] = {}
+            failed: set[str] = set()
+            first_error: Exception | None = None
             for metric in self._config["metrics"]:
+                self._ensure_gauge(metric["name"])
                 try:
-                    template = Template(metric["template"], self.hass)
-                    rendered_value = template.async_render()
-                    if rendered_value is None:
-                        _LOGGER.error(f"Template for {metric['name']} returned None")
-                        raise UpdateFailed(f"Template {metric['name']} returned None")
+                    value, observations = self._evaluate_metric(metric)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.error(f"Error updating metric {metric['name']}: {err}")
+                    failed.add(metric["name"])
+                    first_error = first_error or err
+                    continue
+                metrics_data[metric["name"]] = value
+                series.setdefault(metric["name"], []).extend(observations)
 
-                    gauge = self.meter.create_gauge(
-                        metric["name"], description=f"HA {metric['name']}"
-                    )
-                    base_attributes = self._render_metric_attributes(metric)
-
-                    series_entries = self._extract_series_entries(
-                        rendered_value, metric["name"]
-                    )
-                    if series_entries is None:
-                        float_value = self._coerce_to_float(
-                            rendered_value, metric["name"]
-                        )
-                        set_kwargs: dict[str, Any] = {}
-                        if base_attributes:
-                            set_kwargs["attributes"] = base_attributes
-                        gauge.set(float_value, **set_kwargs)
-                        metrics_data[metric["name"]] = float_value
-                        _LOGGER.debug(
-                            "Updated metric %s: %s", metric["name"], float_value
-                        )
-                        continue
-
-                    metrics_data[metric["name"]] = []
-                    for index, series_entry in enumerate(series_entries):
-                        float_value = self._coerce_to_float(
-                            series_entry["value"],
-                            metric["name"],
-                            series_index=index,
-                        )
-                        entry_attributes = dict(base_attributes)
-                        entry_attributes.update(series_entry["attributes"])
-                        set_kwargs: dict[str, Any] = {}
-                        if entry_attributes:
-                            set_kwargs["attributes"] = entry_attributes
-                        gauge.set(float_value, **set_kwargs)
-                        metrics_data[metric["name"]].append(
-                            {"value": float_value, "attributes": entry_attributes}
-                        )
-                        _LOGGER.debug(
-                            "Updated metric %s series %s: %s",
-                            metric["name"],
-                            entry_attributes,
-                            float_value,
-                        )
-                except TemplateError as err:
-                    _LOGGER.error(f"Template {metric} is invalid: {err}")
-                    raise UpdateFailed(f"Template {metric} is invalid: {err}")
-
-            self.last_update_success = True
-            return {"success": True, "data": metrics_data, "enabled": True}
+            self._series = {
+                name: tuple(observations)
+                for name, observations in series.items()
+                if name not in failed
+            }
         except Exception as err:  # noqa: BLE001
             self.last_update_success = False
             _LOGGER.error(f"Error updating metrics: {err}")
             raise UpdateFailed(f"Failed to update metrics: {err}")
+        if first_error is not None:
+            self.last_update_success = False
+            raise UpdateFailed(f"Failed to update metrics: {first_error}")
+        self.last_update_success = True
+        return {"success": True, "data": metrics_data, "enabled": True}
 
     async def async_request_refresh(self) -> None:
         """Request a refresh and always notify listeners to re-evaluate.
