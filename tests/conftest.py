@@ -14,6 +14,12 @@ if "HA_CLONE" in os.environ:
     sys.modules["pytest_homeassistant_custom_component"] = __import__("tests")
 
 
+@pytest.fixture(autouse=True, scope="session")
+def mock_bluetooth_adapters():
+    """Skip the plugin bluetooth mocks; this integration does not use bluetooth."""
+    yield
+
+
 @pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(
     enable_custom_integrations: None,
